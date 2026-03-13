@@ -1,0 +1,109 @@
+# ============================================================================
+# Script: Hunt-UserSpaceThreats_Tuned
+# Purpose: Identifies PUPs/Adware/Malware using User-Space persistence and execution
+# ============================================================================
+
+$ThreatHits = @()
+# ADDED Avaya and Box to the KnownGoodRegex filter
+$KnownGoodRegex = "(?i)(OneDrive|Teams|Discord|Spotify|Slack|Zoom|Webex|Chrome|Edge|Brave|Firefox|Update|Squirrel|Postman|Grammarly|Avaya|Box)"
+
+Write-Host "[+] Starting Generic User-Space Threat Hunt..." -ForegroundColor Cyan
+
+# ----------------------------------------------------------------------------
+# 1. PROCESS CHECK: Processes running from AppData or Temp (Filtered)
+# ----------------------------------------------------------------------------
+Write-Host "[*] Hunting anomalous processes in user-space..." -ForegroundColor Yellow
+
+$UserSpaceProcs = Get-Process | Where-Object {
+    $_.Path -match "(?i)\\Users\\[^\\]+\\(AppData|Downloads|Temp)\\" -and 
+    $_.Path -notmatch $KnownGoodRegex
+}
+
+foreach ($Proc in $UserSpaceProcs) {
+    $ThreatHits += [PSCustomObject]@{
+        Category = "Process"
+        TargetName = "$($Proc.ProcessName).exe"
+        Location = $Proc.Path
+        Indicator = "Running from User-Space"
+    }
+}
+
+# ----------------------------------------------------------------------------
+# 2. SCHEDULED TASK CHECK: Tasks launching binaries from AppData/Temp
+# ----------------------------------------------------------------------------
+Write-Host "[*] Hunting suspicious user-space scheduled tasks..." -ForegroundColor Yellow
+
+$SuspiciousTasks = Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {
+    $_.Actions.Execute -match "(?i)\\Users\\[^\\]+\\(AppData|Downloads|Temp)\\" -and
+    $_.Actions.Execute -notmatch $KnownGoodRegex
+}
+
+foreach ($Task in $SuspiciousTasks) {
+    $ThreatHits += [PSCustomObject]@{
+        Category = "Task"
+        TargetName = $Task.TaskName
+        Location = $Task.Actions.Execute
+        Indicator = "Executes from User-Space"
+    }
+}
+
+# ----------------------------------------------------------------------------
+# 3. REGISTRY CHECK: Run keys pointing to AppData/Temp across all users
+# ----------------------------------------------------------------------------
+Write-Host "[*] Hunting anomalous Registry Run keys in all HKU hives..." -ForegroundColor Yellow
+
+$UserHives = Get-ChildItem -Path "Registry::HKEY_USERS" -ErrorAction SilentlyContinue | Where-Object {$_.Name -match "S-1-5-21"}
+
+foreach ($Hive in $UserHives) {
+    $RunKeyPath = "$($Hive.PSPath)\Software\Microsoft\Windows\CurrentVersion\Run"
+    if (Test-Path $RunKeyPath) {
+        $RunValues = Get-ItemProperty -Path $RunKeyPath -ErrorAction SilentlyContinue
+        $MaliciousProperties = $RunValues | Get-Member -MemberType NoteProperty | Where-Object {
+            $RunValues.($_.Name) -match "(?i)\\Users\\[^\\]+\\(AppData|Downloads|Temp)\\" -and
+            $RunValues.($_.Name) -notmatch $KnownGoodRegex
+        }
+
+        foreach ($Prop in $MaliciousProperties) {
+            $ThreatHits += [PSCustomObject]@{
+                Category = "Registry"
+                TargetName = "HKU\$($Hive.PSChildName)\...\Run\$($Prop.Name)"
+                Location = $RunValues.($Prop.Name)
+                Indicator = "Run Key points to User-Space"
+            }
+        }
+    }
+}
+
+# ----------------------------------------------------------------------------
+# 4. FILE SYSTEM CHECK: Deceptive downloads masquerading as documents
+# ----------------------------------------------------------------------------
+Write-Host "[*] Hunting deceptive executables in Downloads folders..." -ForegroundColor Yellow
+
+$DeceptivePatterns = @("*PDF*.exe", "*Doc*.exe", "*Invoice*.exe", "*Receipt*.exe", "*Scan*.exe", "*Statement*.exe", "*.pdf.exe", "*.docx.exe")
+$DeceptiveFiles = @()
+
+foreach ($Pattern in $DeceptivePatterns) {
+    $DeceptiveFiles += Get-ChildItem -Path "C:\Users\*\Downloads\$Pattern" -File -ErrorAction SilentlyContinue
+}
+
+foreach ($File in $DeceptiveFiles) {
+    $ThreatHits += [PSCustomObject]@{
+        Category = "File System"
+        TargetName = $File.Name
+        Location = $File.FullName
+        Indicator = "Deceptive Executable Name (Possible Dropper)"
+    }
+}
+
+# ----------------------------------------------------------------------------
+# 5. SUMMARY
+# ----------------------------------------------------------------------------
+Write-Host "`n=================================================================" -ForegroundColor Cyan
+Write-Host " HUNT COMPLETE: ANALYZE BELOW RESULTS FOR SUSPICIOUS ACTIVITY" -ForegroundColor White
+Write-Host "=================================================================`n" -ForegroundColor Cyan
+
+if ($ThreatHits.Count -gt 0) {
+    $ThreatHits | Format-Table -AutoSize -Wrap
+} else {
+    Write-Host "[-] No suspicious user-space persistence, execution, or deceptive downloads found." -ForegroundColor Green
+}
